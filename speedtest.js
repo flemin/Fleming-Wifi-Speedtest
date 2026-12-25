@@ -2,7 +2,12 @@
 // Strict Asia/Manila (UTC+8) Timezone Normalization + O(1) Batch Ingest
 
 const MANILA_TZ = 'Asia/Manila';
-const CACHE_KEY = 'fleming_speedtest_cache_v4';
+const CACHE_KEY = 'fleming_speedtest_cache_v5';
+const CONTINUOUS_30M_START_MS = Date.parse('2026-09-01T00:00:00+08:00');
+const HALF_HOUR_MS = 30 * 60 * 1000;
+const MISSED_SLOT_THRESHOLD_MS = 50 * 60 * 1000; // >= 50m between checks = at least one missed 30-min half-hour slot
+const TRAILING_OUTAGE_GRACE_MS = 15 * 60 * 1000; // 15m grace after a scheduled 30-min tick before marking ongoing down
+const MAX_SYNTHETIC_GAP_MS = 48 * 3600 * 1000;   // Ignore multi-day historical collector pauses > 48h
 
 // Reusable Intl formatter (created once instead of per-call for 50x faster date parsing)
 const manilaFormatter = new Intl.DateTimeFormat('en-US', {
@@ -52,6 +57,7 @@ let hoveredDate = null;
 let coreRouterLogs = [];
 let homeMikroLogs = [];
 const seenLogKeys = new Set(); // O(1) deduplication key set: "Device|YYYY-MM-DD HH:MM:SS"
+let gitTreeVerifiedLive = false; // Only synthesize trailing ongoing-down slots after live GitHub tree delta check succeeds
 let chartInstance = null;
 let initialDateLoaded = false;
 
@@ -168,9 +174,87 @@ function insertLogEntryFast(entry) {
   return true;
 }
 
+function buildSyntheticDownEntry(device, slotMs) {
+  const dateObj = new Date(slotMs);
+  const manilaParts = getManilaParts(dateObj);
+  const y = String(manilaParts.year);
+  const mo = String(manilaParts.month + 1).padStart(2, '0');
+  const d = String(manilaParts.day).padStart(2, '0');
+  const hh = String(manilaParts.hour).padStart(2, '0');
+  const mm = String(manilaParts.minute).padStart(2, '0');
+  const dateStr = `${y}-${mo}-${d}`;
+  const timeStr = `${hh}:${mm}:00`;
+  return {
+    device,
+    date: dateStr,
+    time: timeStr,
+    timestamp: `${dateStr} ${timeStr}`,
+    dateObj,
+    manila: { ...manilaParts, second: 0 },
+    dayMs: Date.UTC(manilaParts.year, manilaParts.month, manilaParts.day),
+    speed_mbps: 0,
+    unit: 'Mbps',
+    ping_ms: 0,
+    packet_loss: 100,
+    isSyntheticDown: true,
+    target: device === 'CoreRouter'
+      ? 'Missed 30-Min Check (WAN / Router Down)'
+      : 'Missed 30-Min Check (HomeMikro Down)'
+  };
+}
+
+function nextScheduledHalfHourMs(afterMs, offsetMinutes) {
+  const offsetMs = offsetMinutes * 60 * 1000;
+  // Snap afterMs to nearest 30m grid with offsetMinutes, then step +30m
+  const snapped = Math.round((afterMs - offsetMs) / HALF_HOUR_MS) * HALF_HOUR_MS + offsetMs;
+  return (snapped <= afterMs + 5 * 60 * 1000) ? (snapped + HALF_HOUR_MS) : snapped;
+}
+
+function injectMissedHalfHourSlotsForDevice(logsArr, device, offsetMinutes) {
+  const realLogs = logsArr.filter(l => !l.isSyntheticDown);
+  realLogs.sort((a, b) => a.dateObj - b.dateObj);
+  if (realLogs.length === 0) return realLogs;
+
+  const merged = [];
+  for (let i = 0; i < realLogs.length; i++) {
+    const cur = realLogs[i];
+    if (i > 0) {
+      const prev = realLogs[i - 1];
+      const prevMs = prev.dateObj.getTime();
+      const curMs = cur.dateObj.getTime();
+      const gapMs = curMs - prevMs;
+      if (prevMs >= CONTINUOUS_30M_START_MS && gapMs >= MISSED_SLOT_THRESHOLD_MS && gapMs <= MAX_SYNTHETIC_GAP_MS) {
+        let slotMs = nextScheduledHalfHourMs(prevMs, offsetMinutes);
+        while (slotMs <= curMs - 20 * 60 * 1000) {
+          merged.push(buildSyntheticDownEntry(device, slotMs));
+          slotMs += HALF_HOUR_MS;
+        }
+      }
+    }
+    merged.push(cur);
+  }
+
+  // Also detect an ongoing >= 30-minute outage right now, ONLY after live GitHub tree delta check succeeded
+  if (gitTreeVerifiedLive) {
+    const lastReal = realLogs[realLogs.length - 1];
+    const lastMs = lastReal.dateObj.getTime();
+    const nowMs = Date.now();
+    const trailingGapMs = nowMs - lastMs;
+    if (lastMs >= CONTINUOUS_30M_START_MS && trailingGapMs >= (HALF_HOUR_MS + TRAILING_OUTAGE_GRACE_MS) && trailingGapMs <= MAX_SYNTHETIC_GAP_MS) {
+      let slotMs = nextScheduledHalfHourMs(lastMs, offsetMinutes);
+      while (slotMs <= nowMs - TRAILING_OUTAGE_GRACE_MS) {
+        merged.push(buildSyntheticDownEntry(device, slotMs));
+        slotMs += HALF_HOUR_MS;
+      }
+    }
+  }
+
+  return merged;
+}
+
 function sortAllLogsOnce() {
-  coreRouterLogs.sort((a, b) => a.dateObj - b.dateObj);
-  homeMikroLogs.sort((a, b) => a.dateObj - b.dateObj);
+  coreRouterLogs = injectMissedHalfHourSlotsForDevice(coreRouterLogs, 'CoreRouter', 0);
+  homeMikroLogs = injectMissedHalfHourSlotsForDevice(homeMikroLogs, 'HomeMikro', 15);
 }
 
 function loadFromLocalCache() {
@@ -191,11 +275,11 @@ function loadFromLocalCache() {
 
 function saveToLocalCache() {
   try {
-    // Store compact representation of last 3,000 logs (~45 days) for instant 0ms startup
-    const recentCore = coreRouterLogs.slice(-1500).map(l => ({
+    // Store compact representation of last 3,000 real logs (~45 days) for instant 0ms startup
+    const recentCore = coreRouterLogs.filter(l => !l.isSyntheticDown).slice(-1500).map(l => ({
       device: l.device, date: l.date, time: l.time, speed_mbps: l.speed_mbps
     }));
-    const recentHome = homeMikroLogs.slice(-1500).map(l => ({
+    const recentHome = homeMikroLogs.filter(l => !l.isSyntheticDown).slice(-1500).map(l => ({
       device: l.device, date: l.date, time: l.time, speed_mbps: l.speed_mbps
     }));
     localStorage.setItem(CACHE_KEY, JSON.stringify([...recentCore, ...recentHome]));
@@ -285,10 +369,14 @@ async function syncLatestNetworkLogs(isManualRefresh = false) {
               } catch {}
             })
           );
-          if (deltaAdded) {
-            sortAllLogsOnce();
-            addedAny = true;
-          }
+          gitTreeVerifiedLive = true;
+          sortAllLogsOnce();
+          if (deltaAdded) addedAny = true;
+        } else {
+          gitTreeVerifiedLive = true;
+          const prevLen = coreRouterLogs.length + homeMikroLogs.length;
+          sortAllLogsOnce();
+          if ((coreRouterLogs.length + homeMikroLogs.length) !== prevLen) addedAny = true;
         }
       }
     }
@@ -549,9 +637,9 @@ function formatDurationMinutes(totalMins) {
   return `${hrs}h ${mins}m`;
 }
 
-// Color coding: ONLY 0 Mbps is Red (Outage). All > 0 Mbps speeds are Cyan/Emerald!
+// Color coding: 0 Mbps is Red (Outage / Missed 30m Check). All > 0 Mbps speeds are Cyan/Emerald!
 function getSpeedColorStyle(speed, isCore = true) {
-  if (speed === 0 && isCore) {
+  if (speed === 0) {
     return {
       bg: 'rgba(239, 68, 68, 0.22)',
       text: '#fca5a5',
@@ -1011,7 +1099,7 @@ function renderUptimeRibbon() {
     const slice = document.createElement('div');
     slice.className = `ribbon-slice ${hasOutage ? 'down' : 'up'}`;
     slice.title = hasOutage
-      ? `🔴 ISP1 OUTAGE (0 Mbps) • ${formatHumanReadableManila(sample.dateObj)}`
+      ? `🔴 DOWN (${sample.isSyntheticDown ? 'Missed 30-Min Check' : '0 Mbps Outage'}) • ${formatHumanReadableManila(sample.dateObj)}`
       : `🟢 ISP1 ONLINE (${sample.speed_mbps} Mbps) • ${formatHumanReadableManila(sample.dateObj)}`;
     bar.appendChild(slice);
   }
@@ -1217,7 +1305,9 @@ function renderDualTables() {
     rowsToRender.forEach((log) => {
       const tr = document.createElement('tr');
       const colorStyle = getSpeedColorStyle(log.speed_mbps, true);
-      const label = log.speed_mbps === 0 ? '0 Mbps (DOWN)' : `${log.speed_mbps} Mbps`;
+      const label = log.speed_mbps === 0
+        ? (log.isSyntheticDown ? '0 Mbps (DOWN • Missed 30m)' : '0 Mbps (DOWN)')
+        : `${log.speed_mbps} Mbps`;
       
       tr.innerHTML = `
         <td class="time-cell">${formatHumanReadableManila(log.dateObj)}</td>
@@ -1247,12 +1337,15 @@ function renderDualTables() {
     rowsToRender.forEach((log) => {
       const tr = document.createElement('tr');
       const colorStyle = getSpeedColorStyle(log.speed_mbps, false);
+      const homeLabel = log.speed_mbps === 0
+        ? (log.isSyntheticDown ? '0 Mbps (DOWN • Missed 30m)' : '0 Mbps (DOWN)')
+        : `${log.speed_mbps} Mbps`;
       
       tr.innerHTML = `
         <td class="time-cell">${formatHumanReadableManila(log.dateObj)}</td>
         <td>
           <span class="speed-badge" style="background: ${colorStyle.bg}; color: ${colorStyle.text}; border: 1px solid ${colorStyle.border};">
-            ${log.speed_mbps} Mbps
+            ${homeLabel}
           </span>
         </td>
         <td><span class="target-badge">${log.target}</span></td>
@@ -1339,20 +1432,24 @@ function renderAdaptiveTrendChart() {
     const l = filteredCore[i];
     const b = getBucketInfo(l);
     if (!buckets.has(b.sortVal)) {
-      buckets.set(b.sortVal, { sortVal: b.sortVal, label: b.label, core: [], home: [], hasCoreZero: false });
+      buckets.set(b.sortVal, { sortVal: b.sortVal, label: b.label, core: [], home: [], hasCoreZero: false, hasCoreMissed: false, hasHomeZero: false, hasHomeMissed: false });
     }
     const slot = buckets.get(b.sortVal);
     slot.core.push(l.speed_mbps);
     if (l.speed_mbps === 0) slot.hasCoreZero = true;
+    if (l.isSyntheticDown) slot.hasCoreMissed = true;
   }
 
   for (let i = 0; i < filteredHome.length; i++) {
     const l = filteredHome[i];
     const b = getBucketInfo(l);
     if (!buckets.has(b.sortVal)) {
-      buckets.set(b.sortVal, { sortVal: b.sortVal, label: b.label, core: [], home: [], hasCoreZero: false });
+      buckets.set(b.sortVal, { sortVal: b.sortVal, label: b.label, core: [], home: [], hasCoreZero: false, hasCoreMissed: false, hasHomeZero: false, hasHomeMissed: false });
     }
-    buckets.get(b.sortVal).home.push(l.speed_mbps);
+    const slot = buckets.get(b.sortVal);
+    slot.home.push(l.speed_mbps);
+    if (l.speed_mbps === 0) slot.hasHomeZero = true;
+    if (l.isSyntheticDown) slot.hasHomeMissed = true;
   }
 
   const sortedSlots = Array.from(buckets.values()).sort((a, b) => a.sortVal - b.sortVal);
@@ -1360,7 +1457,11 @@ function renderAdaptiveTrendChart() {
   const coreData = [];
   const homeData = [];
   const corePointColors = [];
+  const corePointBorders = [];
   const corePointRadii = [];
+  const homePointColors = [];
+  const homePointBorders = [];
+  const homePointRadii = [];
 
   let maxObserved = 600;
 
@@ -1368,20 +1469,24 @@ function renderAdaptiveTrendChart() {
     const s = sortedSlots[i];
     let cVal = null;
     if (s.core.length > 0) {
-      // If any check in the bucket was 0 Mbps, preserve 0 so outages are never hidden by averaging!
+      // If any 30-min check in the bucket was 0 Mbps or missed (>=30m down), preserve 0 so red down markers never average out!
       cVal = s.hasCoreZero ? 0 : Math.round(s.core.reduce((a, b) => a + b, 0) / s.core.length);
       if (cVal > maxObserved) maxObserved = cVal;
     }
     coreData.push(cVal);
     corePointColors.push(cVal === 0 ? '#ef4444' : '#38bdf8');
-    corePointRadii.push(cVal === 0 ? 6 : (labels.length > 150 ? 2 : 3.5));
+    corePointBorders.push(cVal === 0 ? '#fecaca' : '#38bdf8');
+    corePointRadii.push(cVal === 0 ? 6.5 : (labels.length > 150 ? 2 : 3.5));
 
     let hVal = null;
     if (s.home.length > 0) {
-      hVal = Math.round(s.home.reduce((a, b) => a + b, 0) / s.home.length);
+      hVal = s.hasHomeZero ? 0 : Math.round(s.home.reduce((a, b) => a + b, 0) / s.home.length);
       if (hVal > maxObserved) maxObserved = hVal;
     }
     homeData.push(hVal);
+    homePointColors.push(hVal === 0 ? '#ef4444' : '#c084fc');
+    homePointBorders.push(hVal === 0 ? '#fecaca' : '#c084fc');
+    homePointRadii.push(hVal === 0 ? 5.5 : (labels.length > 150 ? 1.5 : 3));
   }
 
   const yMax = maxObserved > 600 ? Math.min(1100, Math.ceil(maxObserved / 100) * 100) : 600;
@@ -1402,9 +1507,10 @@ function renderAdaptiveTrendChart() {
           backgroundColor: 'rgba(56, 189, 248, 0.12)',
           borderWidth: 2.5,
           pointRadius: corePointRadii,
-          pointHoverRadius: 7,
+          pointHoverRadius: 7.5,
           pointBackgroundColor: corePointColors,
-          pointBorderColor: corePointColors,
+          pointBorderColor: corePointBorders,
+          pointBorderWidth: 1.5,
           spanGaps: true,
           tension: 0.2,
           fill: true
@@ -1415,9 +1521,11 @@ function renderAdaptiveTrendChart() {
           borderColor: '#c084fc',
           backgroundColor: 'rgba(192, 132, 252, 0.08)',
           borderWidth: 2,
-          pointRadius: labels.length > 150 ? 1.5 : 3,
-          pointHoverRadius: 6,
-          pointBackgroundColor: '#c084fc',
+          pointRadius: homePointRadii,
+          pointHoverRadius: 6.5,
+          pointBackgroundColor: homePointColors,
+          pointBorderColor: homePointBorders,
+          pointBorderWidth: 1.5,
           spanGaps: true,
           tension: 0.2,
           fill: false
@@ -1446,8 +1554,16 @@ function renderAdaptiveTrendChart() {
           callbacks: {
             label: function(context) {
               const v = context.parsed.y;
+              const slot = sortedSlots[context.dataIndex];
               if (context.datasetIndex === 0 && v === 0) {
-                return 'CoreRouter (ether1-ISP1): 0 Mbps — 🔴 ISP1 OUTAGE';
+                return slot && slot.hasCoreMissed
+                  ? 'CoreRouter (ether1-ISP1): 0 Mbps — 🔴 DOWN (Missed 30-Min Check)'
+                  : 'CoreRouter (ether1-ISP1): 0 Mbps — 🔴 ISP1 OUTAGE';
+              }
+              if (context.datasetIndex === 1 && v === 0) {
+                return slot && slot.hasHomeMissed
+                  ? 'HomeMikro (vlan100 Backbone): 0 Mbps — 🔴 DOWN (Missed 30-Min Check)'
+                  : 'HomeMikro (vlan100 Backbone): 0 Mbps — 🔴 DOWN (0 Mbps)';
               }
               return `${context.dataset.label}: ${v} Mbps`;
             }
