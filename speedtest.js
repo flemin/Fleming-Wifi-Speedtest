@@ -5,9 +5,9 @@ const MANILA_TZ = 'Asia/Manila';
 const CACHE_KEY = 'fleming_speedtest_cache_v5';
 const CONTINUOUS_30M_START_MS = Date.parse('2026-09-01T00:00:00+08:00');
 const HALF_HOUR_MS = 30 * 60 * 1000;
-const MISSED_SLOT_THRESHOLD_MS = 50 * 60 * 1000; // >= 50m between checks = at least one missed 30-min half-hour slot
-const TRAILING_OUTAGE_GRACE_MS = 15 * 60 * 1000; // 15m grace after a scheduled 30-min tick before marking ongoing down
-const MAX_SYNTHETIC_GAP_MS = 48 * 3600 * 1000;   // Ignore multi-day historical collector pauses > 48h
+const MIN_NEIGHBOR_CLEARANCE_MS = 15 * 60 * 1000; // A scheduled 30-min slot is missed if no real check occurred within +/-15m
+const TRAILING_OUTAGE_GRACE_MS = 15 * 60 * 1000;  // 15m grace after a scheduled 30-min tick before marking ongoing down
+const MAX_SYNTHETIC_GAP_MS = 48 * 3600 * 1000;    // Ignore multi-day historical collector pauses > 48h
 
 // Reusable Intl formatter (created once instead of per-call for 50x faster date parsing)
 const manilaFormatter = new Intl.DateTimeFormat('en-US', {
@@ -203,11 +203,9 @@ function buildSyntheticDownEntry(device, slotMs) {
   };
 }
 
-function nextScheduledHalfHourMs(afterMs, offsetMinutes) {
+function snapToHalfHourGridMs(tsMs, offsetMinutes) {
   const offsetMs = offsetMinutes * 60 * 1000;
-  // Snap afterMs to nearest 30m grid with offsetMinutes, then step +30m
-  const snapped = Math.round((afterMs - offsetMs) / HALF_HOUR_MS) * HALF_HOUR_MS + offsetMs;
-  return (snapped <= afterMs + 5 * 60 * 1000) ? (snapped + HALF_HOUR_MS) : snapped;
+  return Math.round((tsMs - offsetMs) / HALF_HOUR_MS) * HALF_HOUR_MS + offsetMs;
 }
 
 function injectMissedHalfHourSlotsForDevice(logsArr, device, offsetMinutes) {
@@ -223,10 +221,13 @@ function injectMissedHalfHourSlotsForDevice(logsArr, device, offsetMinutes) {
       const prevMs = prev.dateObj.getTime();
       const curMs = cur.dateObj.getTime();
       const gapMs = curMs - prevMs;
-      if (prevMs >= CONTINUOUS_30M_START_MS && gapMs >= MISSED_SLOT_THRESHOLD_MS && gapMs <= MAX_SYNTHETIC_GAP_MS) {
-        let slotMs = nextScheduledHalfHourMs(prevMs, offsetMinutes);
-        while (slotMs <= curMs - 20 * 60 * 1000) {
-          merged.push(buildSyntheticDownEntry(device, slotMs));
+      if (prevMs >= CONTINUOUS_30M_START_MS && gapMs >= 45 * 60 * 1000 && gapMs <= MAX_SYNTHETIC_GAP_MS) {
+        let slotMs = snapToHalfHourGridMs(prevMs, offsetMinutes) + HALF_HOUR_MS;
+        const lastCandidateMs = snapToHalfHourGridMs(curMs, offsetMinutes);
+        while (slotMs <= lastCandidateMs) {
+          if ((slotMs - prevMs) >= MIN_NEIGHBOR_CLEARANCE_MS && (curMs - slotMs) >= MIN_NEIGHBOR_CLEARANCE_MS) {
+            merged.push(buildSyntheticDownEntry(device, slotMs));
+          }
           slotMs += HALF_HOUR_MS;
         }
       }
@@ -241,9 +242,11 @@ function injectMissedHalfHourSlotsForDevice(logsArr, device, offsetMinutes) {
     const nowMs = Date.now();
     const trailingGapMs = nowMs - lastMs;
     if (lastMs >= CONTINUOUS_30M_START_MS && trailingGapMs >= (HALF_HOUR_MS + TRAILING_OUTAGE_GRACE_MS) && trailingGapMs <= MAX_SYNTHETIC_GAP_MS) {
-      let slotMs = nextScheduledHalfHourMs(lastMs, offsetMinutes);
+      let slotMs = snapToHalfHourGridMs(lastMs, offsetMinutes) + HALF_HOUR_MS;
       while (slotMs <= nowMs - TRAILING_OUTAGE_GRACE_MS) {
-        merged.push(buildSyntheticDownEntry(device, slotMs));
+        if ((slotMs - lastMs) >= MIN_NEIGHBOR_CLEARANCE_MS) {
+          merged.push(buildSyntheticDownEntry(device, slotMs));
+        }
         slotMs += HALF_HOUR_MS;
       }
     }
@@ -353,31 +356,26 @@ async function syncLatestNetworkLogs(isManualRefresh = false) {
           }
         }
 
-        // Only fetch the newest unseen delta files (at most 24 total)
+        // Fetch unseen delta files (up to 120 = 2.5 days of unrolled raw logs so no false gap appears before rollup)
+        const prevTotalLen = coreRouterLogs.length + homeMikroLogs.length;
         if (unseenFiles.length > 0) {
           unseenFiles.sort((a, b) => b.sortKey.localeCompare(a.sortKey));
-          const toFetch = unseenFiles.slice(0, 24);
-          let deltaAdded = false;
+          const toFetch = unseenFiles.slice(0, 120);
           await Promise.all(
             toFetch.map(async (f) => {
               try {
                 const fileRes = await fetch(`https://raw.githubusercontent.com/flemin/Fleming-Wifi-Speedtest/main/${encodeURI(f.path)}`);
                 if (fileRes.ok) {
                   const item = await fileRes.json();
-                  if (insertLogEntryFast(item)) deltaAdded = true;
+                  insertLogEntryFast(item);
                 }
               } catch {}
             })
           );
-          gitTreeVerifiedLive = true;
-          sortAllLogsOnce();
-          if (deltaAdded) addedAny = true;
-        } else {
-          gitTreeVerifiedLive = true;
-          const prevLen = coreRouterLogs.length + homeMikroLogs.length;
-          sortAllLogsOnce();
-          if ((coreRouterLogs.length + homeMikroLogs.length) !== prevLen) addedAny = true;
         }
+        gitTreeVerifiedLive = true;
+        sortAllLogsOnce();
+        if ((coreRouterLogs.length + homeMikroLogs.length) !== prevTotalLen) addedAny = true;
       }
     }
   } catch (err) {
