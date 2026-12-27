@@ -1,5 +1,5 @@
-// Fleming WiFi PWA Service Worker
-const CACHE_NAME = 'fleming-wifi-cache-v4';
+// Fleming WiFi PWA Service Worker (Network-First for HTML/JS/CSS & JSON so Desktop & Mobile never drift)
+const CACHE_NAME = 'fleming-wifi-cache-v5';
 const ASSETS_TO_CACHE = [
   './',
   './index.html',
@@ -38,18 +38,33 @@ self.addEventListener('activate', (event) => {
 });
 
 self.addEventListener('fetch', (event) => {
+  if (event.request.method !== 'GET') return;
   const url = event.request.url;
 
-  // Network-First for real-time JSON log files and API calls
-  if (url.includes('.json') || url.includes('api.github.com')) {
+  // Network-First (with cache-bypass revalidation) for HTML, JS, CSS, JSON, and GitHub API so Desktop & Mobile always match!
+  const isSameOriginAppAsset =
+    event.request.mode === 'navigate' ||
+    /\.(html|js|css|json)(\?|$)/i.test(url) ||
+    url.endsWith('/Fleming-Wifi-Speedtest/') ||
+    url.includes('api.github.com') ||
+    url.includes('raw.githubusercontent.com');
+
+  if (isSameOriginAppAsset) {
     event.respondWith(
-      fetch(event.request)
-        .catch(() => caches.match(event.request))
+      fetch(event.request, { cache: 'no-cache' })
+        .then((networkResponse) => {
+          if (networkResponse && networkResponse.status === 200 && !url.includes('api.github.com')) {
+            const resClone = networkResponse.clone();
+            caches.open(CACHE_NAME).then((cache) => cache.put(event.request, resClone));
+          }
+          return networkResponse;
+        })
+        .catch(() => caches.match(event.request, { ignoreSearch: true }))
     );
     return;
   }
 
-  // Stale-While-Revalidate for app shell assets
+  // Cache-First with background refresh only for static icons / third-party fonts & Chart.js CDN
   event.respondWith(
     caches.match(event.request).then((cachedResponse) => {
       const fetchPromise = fetch(event.request).then((networkResponse) => {

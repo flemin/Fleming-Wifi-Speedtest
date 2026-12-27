@@ -77,9 +77,19 @@ document.addEventListener('DOMContentLoaded', async () => {
   // 2. Fast Incremental Network Sync (logs_index.json + only unseen delta files)
   await syncLatestNetworkLogs(false);
 
-  // Register PWA Service Worker
+  // Register PWA Service Worker & auto-reload once if an older cached SW is replaced
   if ('serviceWorker' in navigator) {
-    navigator.serviceWorker.register('./sw.js').catch(() => {});
+    const hadController = !!navigator.serviceWorker.controller;
+    let swReloading = false;
+    navigator.serviceWorker.addEventListener('controllerchange', () => {
+      if (hadController && !swReloading) {
+        swReloading = true;
+        window.location.reload();
+      }
+    });
+    navigator.serviceWorker.register('./sw.js', { updateViaCache: 'none' })
+      .then((reg) => { try { reg.update(); } catch {} })
+      .catch(() => {});
   }
 
   // PWA Install Prompt
@@ -377,6 +387,20 @@ async function syncLatestNetworkLogs(isManualRefresh = false) {
         sortAllLogsOnce();
         if ((coreRouterLogs.length + homeMikroLogs.length) !== prevTotalLen) addedAny = true;
       }
+    } else {
+      // Rate-limit fallback on shared Wi-Fi NAT (60 req/hr on api.github.com): pull latest.json via raw.githubusercontent.com (no rate limit)
+      await Promise.all(
+        ['CoreRouter', 'HomeMikro'].map(async (dev) => {
+          try {
+            const lr = await fetch(`https://raw.githubusercontent.com/flemin/Fleming-Wifi-Speedtest/main/Device%20Speedtest%20Logs/${dev}/latest.json?v=${cb}`);
+            if (lr.ok) {
+              const item = await lr.json();
+              if (insertLogEntryFast(item)) addedAny = true;
+            }
+          } catch {}
+        })
+      );
+      if (addedAny) sortAllLogsOnce();
     }
   } catch (err) {
     console.warn('Git tree delta note:', err);
